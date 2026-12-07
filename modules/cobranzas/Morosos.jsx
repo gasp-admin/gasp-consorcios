@@ -147,6 +147,7 @@ export default function Morosos() {
           vencida: sa - pg,           // capital que arrastra de periodos previos -> criterio de mora
           interes: im,
         }
+        expUF[d.unidad_id] = mo       // expensa del periodo (para estimar meses de mora)
       }
     } else if (ult) {
       const { data: lufs } = await supabase.from('con_liquidacion_uf')
