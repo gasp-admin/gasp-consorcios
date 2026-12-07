@@ -111,7 +111,7 @@ export default function Morosos() {
     setLoading(true)
     const corte = consorcioActivo?.fecha_corte_nativo || null
     const { data: exps } = await supabase.from('con_expensas')
-      .select('id, periodo, fecha_vencimiento').eq('consorcio_id', consorcioId).eq('estado', 'cerrada')
+      .select('id, periodo, fecha_vencimiento, fuente').eq('consorcio_id', consorcioId).eq('estado', 'cerrada')
       .order('periodo', { ascending: false }).limit(1)
     const ult = exps?.[0] || null
 
@@ -134,6 +134,19 @@ export default function Morosos() {
         if (!saldoUF[m.unidad_id]) saldoUF[m.unidad_id] = { deuda: 0, interes: 0 }
         saldoUF[m.unidad_id].deuda += val
         if (m.categoria === 'interes_mora' && m.tipo === 'debito') saldoUF[m.unidad_id].interes += Number(m.monto || 0)
+      }
+    } else if (ult && ult.fuente === 'gasp') {
+      // Born-native puro (sin corte, sin con_liquidacion_uf): el saldo vive en con_expensas_detalle.
+      const { data: dets } = await supabase.from('con_expensas_detalle')
+        .select('unidad_id, saldo_anterior, monto, interes_mora, pagos_periodo').eq('expensa_id', ult.id)
+      for (const d of (dets || [])) {
+        const sa = Number(d.saldo_anterior || 0), mo = Number(d.monto || 0)
+        const im = Number(d.interes_mora || 0), pg = Number(d.pagos_periodo || 0)
+        saldoUF[d.unidad_id] = {
+          deuda: sa + mo + im - pg,   // saldo total exacto (= cta cte / PDF) -> reclamo
+          vencida: sa - pg,           // capital que arrastra de periodos previos -> criterio de mora
+          interes: im,
+        }
       }
     } else if (ult) {
       const { data: lufs } = await supabase.from('con_liquidacion_uf')
