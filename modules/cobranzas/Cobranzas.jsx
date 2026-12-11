@@ -39,7 +39,11 @@ export default function Cobranzas() {
     if (exps.length > 0) {
       // Prioridad: 1) expensa abierta con detalles, 2) cerrada más reciente con detalles, 3) cualquier abierta, 4) la primera
       const abConDatos = exps.find(e => e.estado === 'abierta' && e.tipo !== 'migracion' && parseFloat(e.total_expensa) > 0)
-      const cerradaReciente = exps.find(e => e.estado === 'cerrada')
+      // (2026-12) Saltear cerradas sin liquidación real: un puente de caja de migración (tipo 'migracion'
+      // o total_expensa 0, sin detalle por UF) hacía que el default cayera ahí y mostrara "Sin distribución".
+      // Preferimos la cerrada más reciente CON datos; recién después cualquier cerrada no-migración.
+      const cerradaConDatos = exps.find(e => e.estado === 'cerrada' && e.tipo !== 'migracion' && parseFloat(e.total_expensa) > 0)
+      const cerradaReciente = cerradaConDatos || exps.find(e => e.estado === 'cerrada' && e.tipo !== 'migracion')
       const abSinDatos = exps.find(e => e.estado === 'abierta' && e.tipo !== 'migracion')
       seleccionarExpensa(abConDatos || cerradaReciente || abSinDatos || exps[0])
     }
