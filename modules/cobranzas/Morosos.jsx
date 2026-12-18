@@ -134,7 +134,9 @@ export default function Morosos() {
       //   interes = suma de las líneas de interés/recargo de la cta cte
       const { data: { session: sess } } = await supabase.auth.getSession()
       const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' })
-      const ufsCons = (unidades || []).filter(u => u.consorcio_id === consorcioId || !u.consorcio_id)
+      // Las UF se leen de la base: al cambiar de consorcio, `unidades` del contexto todavía puede ser
+      // la del consorcio anterior (carga asíncrona) y el filtro quedaba vacío → "sin morosos".
+      const { data: ufsCons } = await supabase.from('con_unidades').select('id').eq('consorcio_id', consorcioId)
       const cargarUF = async (u) => {
         try {
           const r = await fetch(`${SUPA_URL}/functions/v1/get-cuenta-corriente`, {
@@ -155,7 +157,8 @@ export default function Morosos() {
           if (ultExp > 0) expUF[u.id] = ultExp
         } catch (_) { /* UF sin cta cte: no se lista */ }
       }
-      for (let i = 0; i < ufsCons.length; i += 6) await Promise.all(ufsCons.slice(i, i + 6).map(cargarUF))
+      const lista_ufs = ufsCons || []
+      for (let i = 0; i < lista_ufs.length; i += 6) await Promise.all(lista_ufs.slice(i, i + 6).map(cargarUF))
     } else if (ult) {
       const { data: lufs } = await supabase.from('con_liquidacion_uf')
         .select('unidad_id, deuda, interes, ajustes, total_uf').eq('expensa_id', ult.id)
