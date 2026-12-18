@@ -26,7 +26,7 @@ export default function EstadoFinanciero() {
   async function cargar() {
     setCargando(true)
     const [
-      { data: detalles },
+      { data: ufsCons },
       { data: cobranzas },
       { data: gastos },
       { data: pagosProv },
@@ -34,8 +34,7 @@ export default function EstadoFinanciero() {
       { data: compPend },
       { data: expensasCerradas },
     ] = await Promise.all([
-      supabase.from('con_expensas_detalle').select('monto,saldo_anterior,interes_mora,pagos_periodo,estado')
-        .eq('consorcio_id', consorcioId),
+      supabase.from('con_unidades').select('id').eq('consorcio_id', consorcioId),
       supabase.from('con_cobranzas').select('monto,fecha,medio_pago')
         .eq('consorcio_id', consorcioId).eq('estado','acreditado')  // criterio caja: unificado con RPC con_estado_financiero
         .gte('fecha', desde).lte('fecha', hasta),
@@ -55,20 +54,23 @@ export default function EstadoFinanciero() {
         .order('periodo', { ascending: false }).limit(13),
     ])
 
-    // Deudores — saldo pendiente según la última expensa abierta
-    // Se toma de con_expensas_detalle filtrado a la expensa abierta actual
-    // Si no hay expensa abierta, se toma la última cerrada
-    // Fórmula por UF: MAX(0, saldo_anterior + monto + interes - pagos)
-    // Deudores: usar el estado del detalle como fuente de verdad
-    // 'pagada' = sin deuda | 'parcial' = debe parte | 'pendiente' = debe todo
-    const deudores = (detalles||[]).reduce((a,d) => {
-      if (d.estado === 'pagada') return a  // Sin deuda
-      if (d.estado === 'pendiente') return a + (parseFloat(d.monto)||0) + (parseFloat(d.interes_mora)||0)
-      // parcial: debe la diferencia
-      const pagado = parseFloat(d.pagos_periodo)||0
-      const cargo  = (parseFloat(d.monto)||0) + (parseFloat(d.interes_mora)||0)
-      return a + Math.max(0, cargo - pagado)
-    }, 0)
+    // Deudores = Σ saldos deudores de cuenta corriente por UF (fuente única: EF get-cuenta-corriente,
+    // mismo criterio que Cta Cte, Portal y Morosos). Es la deuda a la fecha, no depende del rango desde/hasta.
+    // Antes se sumaban TODOS los con_expensas_detalle por estado → acumulaba períodos ya cancelados.
+    const { data:{ session: sess } } = await supabase.auth.getSession()
+    const ids = (ufsCons||[]).map(u => u.id)
+    let deudores = 0, ufDeudoras = 0, ufSinDato = 0
+    for (let i = 0; i < ids.length; i += 6) {
+      const lote = await Promise.all(ids.slice(i, i+6).map(async id => {
+        try { const cc = await getCuentaCorriente(id, sess?.access_token); return Number(cc?.saldo_total) }
+        catch (_) { return NaN }
+      }))
+      for (const v of lote) {
+        if (!isFinite(v)) { ufSinDato++; continue }
+        if (v > 1) { deudores += v; ufDeudoras++ }
+      }
+    }
+    deudores = Math.round(deudores * 100) / 100
 
     // Acreedores (facturas pendientes de pagar a proveedores)
     const acreedores = (compPend||[]).reduce((a,c) => a + (parseFloat(c.saldo_pendiente)||0), 0)
@@ -116,7 +118,7 @@ export default function EstadoFinanciero() {
     const cobradoUltimo   = ultimaExpensa ? parseFloat(ultimaExpensa.total_cobrado)||0   : null
     const gastosUltimo    = ultimaExpensa ? parseFloat(ultimaExpensa.total_gastos)||0    : null
 
-    setDatos({ deudores, acreedores, ingresos, egresos, egresosGastos,
+    setDatos({ deudores, ufDeudoras, ufSinDato, acreedores, ingresos, egresos, egresosGastos,
       egresosPagProv, resultado, porMedio,
       expensasCerradas: expensasCerradas||[],
       ultimaExpensa, saldoCajaUltimo, cobradoUltimo, gastosUltimo })
@@ -222,7 +224,8 @@ export default function EstadoFinanciero() {
               </div>
               <div style={{ fontSize:28, fontWeight:800, color:AZ }}>{fmt(datos.deudores)}</div>
               <div style={{ fontSize:11, color:GR, marginTop:4 }}>
-                Expensas pendientes de cobro a propietarios
+                Saldo deudor de cuenta corriente a hoy · {datos.ufDeudoras} UF
+                {datos.ufSinDato > 0 && <span style={{ color:RJ }}> · ⚠ {datos.ufSinDato} UF sin dato</span>}
               </div>
             </div>
             <div style={{ background:'#fff1f2', borderRadius:10, padding:'20px', border:'1px solid #fecdd3' }}>
