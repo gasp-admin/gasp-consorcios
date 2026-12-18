@@ -23,6 +23,11 @@ export default function CertificadoLibreDeuda() {
   const [montoDeuda, setMontoDeuda]   = useState('')
   const [expSel, setExpSel]       = useState('')   // expensa actual (para monto)
   const [montoProxima, setMontoProxima] = useState('')
+  // Saldo de la UF tomado de la cuenta corriente (fuente única: EF get-cuenta-corriente)
+  const [saldoCC, setSaldoCC]           = useState(null)   // null = sin consultar / error
+  const [cargandoSaldo, setCargandoSaldo] = useState(false)
+  const [errorSaldo, setErrorSaldo]     = useState(null)
+  const [pendPeriodo, setPendPeriodo]   = useState('')     // pendiente de la UF en el período actual
   // Datos editables (pre-cargados del consorcio)
   const [escrituraNro, setEscrituraNro]   = useState('')
   const [escrituraFecha, setEscrituraFecha] = useState('')
@@ -89,6 +94,48 @@ export default function CertificadoLibreDeuda() {
     if (cpObj && !solicitante) setSolicitante(cpObj.apellido_nombre || '')
   }, [ufSel])
 
+  // Pre-cargar estado/monto de deuda desde la cuenta corriente de la UF.
+  // Mismo criterio que Cta Cte, Portal y Morosos (saldo_total de get-cuenta-corriente).
+  useEffect(() => {
+    let cancel = false
+    setSaldoCC(null); setErrorSaldo(null)
+    if (!ufSel) return
+    ;(async () => {
+      setCargandoSaldo(true)
+      try {
+        const { data:{ session: sess } } = await supabase.auth.getSession()
+        const cc = await getCuentaCorriente(ufSel, sess?.access_token)
+        if (cancel) return
+        if (!cc || cc.error || cc.saldo_total === undefined) throw new Error(cc?.error || 'Respuesta sin saldo_total')
+        const saldo = Math.round((Number(cc.saldo_total) || 0) * 100) / 100
+        setSaldoCC(saldo)
+        if (saldo > 1) { setEstadoDeuda('SI'); setMontoDeuda(saldo.toFixed(2)) }
+        else           { setEstadoDeuda('NO'); setMontoDeuda('') }
+      } catch (e) {
+        if (!cancel) setErrorSaldo(e.message || String(e))
+      }
+      if (!cancel) setCargandoSaldo(false)
+    })()
+    return () => { cancel = true }
+  }, [ufSel])
+
+  // Pendiente del período actual para ESTA UF (no el total del consorcio):
+  // min(saldo cta cte, cargo de la UF en esa expensa). Si la UF no debe → 0 (al día).
+  useEffect(() => {
+    let cancel = false
+    if (!ufSel || !expSel || saldoCC === null) { setPendPeriodo(''); return }
+    if (saldoCC <= 1) { setPendPeriodo('0'); return }
+    ;(async () => {
+      const { data } = await supabase.from('con_expensas_detalle')
+        .select('monto,interes_mora').eq('expensa_id', expSel).eq('unidad_id', ufSel).limit(1)
+      if (cancel) return
+      const d = data?.[0]
+      const cargo = d ? (Number(d.monto) || 0) + (Number(d.interes_mora) || 0) : saldoCC
+      setPendPeriodo((Math.round(Math.min(saldoCC, cargo) * 100) / 100).toFixed(2))
+    })()
+    return () => { cancel = true }
+  }, [ufSel, expSel, saldoCC])
+
   // Pre-seleccionar la última expensa cerrada al montar
   useEffect(() => {
     const cerrada = expensas.find(e => e.estado === 'cerrada')
@@ -145,6 +192,12 @@ export default function CertificadoLibreDeuda() {
     if (!ufSel) return setMsg({ tipo:'warn', texto:'Seleccioná la unidad funcional' })
     if (!solicitante.trim()) return setMsg({ tipo:'warn', texto:'Ingresá el nombre del solicitante' })
     if (!expSel) return setMsg({ tipo:'warn', texto:'Seleccioná la expensa para tomar el monto' })
+    if (estadoDeuda === 'NO' && saldoCC !== null && saldoCC > 1) {
+      const ok = typeof window !== 'undefined' && window.confirm(
+        `La cuenta corriente de la UF registra deuda de ${fmt(saldoCC)}.\n` +
+        `¿Confirmás emitir el certificado como "Sin deuda"?`)
+      if (!ok) return
+    }
 
     setGenerando(true); setMsg(null); setTextoGenerado('')
     try {
@@ -158,7 +211,7 @@ export default function CertificadoLibreDeuda() {
         estado_deuda: estadoDeuda,
         monto_deuda: estadoDeuda === 'SI' ? parseFloat(montoDeuda)||0 : 0,
         periodo_actual: expObj?.periodo || '',
-        monto_expensa_actual: expObj?.total_expensa || 0,
+        monto_expensa_actual: parseFloat(pendPeriodo) || 0,   // pendiente de la UF, no total del consorcio
         periodo_proximo: '',
         monto_expensa_proxima: parseFloat(montoProxima)||0,
         // Reglamento
@@ -341,9 +394,26 @@ export default function CertificadoLibreDeuda() {
               <Input label="Monto aprox. expensa próxima ($)" value={montoProxima} onChange={setMontoProxima}
                 type="number" placeholder="0.00" />
             </div>
+            {ufSel && (
+              <div style={{ padding:'8px 12px', borderRadius:8, fontSize:12, marginBottom:8,
+                background: errorSaldo ? '#fef2f2' : '#f0f4ff' }}>
+                {cargandoSaldo ? 'Consultando cuenta corriente…'
+                  : errorSaldo ? `⚠ No se pudo leer la cuenta corriente (${errorSaldo}). Completar estado y monto manualmente.`
+                  : saldoCC !== null ? <>Saldo cuenta corriente UF {ufObj?.numero}: <strong style={{ color: saldoCC > 1 ? RJ : VD }}>
+                      {saldoCC > 1 ? fmt(saldoCC) + ' (deudor)' : saldoCC < -1 ? fmt(-saldoCC) + ' a favor' : 'al día'}</strong>
+                      {estadoDeuda === 'NO' && saldoCC > 1 && <span style={{ color:RJ, fontWeight:700 }}> · Marcado "Sin deuda" pese a saldo deudor</span>}
+                      {estadoDeuda === 'SI' && Math.abs((parseFloat(montoDeuda)||0) - saldoCC) > 1 && <span style={{ color:AM, fontWeight:700 }}> · El monto difiere del saldo de cta cte</span>}
+                    </> : null}
+              </div>
+            )}
             {expObj && (
-              <div style={{ padding:'8px 12px', background:'#f0fdf4', borderRadius:8, fontSize:12 }}>
-                Período actual: <strong>{periodoLabel(expObj.periodo)}</strong> · Total: <strong>{fmt(expObj.total_expensa||0)}</strong>
+              <div style={{ display:'grid', gridTemplateColumns:'1fr 2fr', gap:12, alignItems:'end' }}>
+                <Input label={`Pendiente de la UF en ${periodoLabel(expObj.periodo)} ($)`} value={pendPeriodo}
+                  onChange={setPendPeriodo} type="number" placeholder="0.00" />
+                <div style={{ padding:'8px 12px', background:'#f0fdf4', borderRadius:8, fontSize:12 }}>
+                  Período actual: <strong>{periodoLabel(expObj.periodo)}</strong> · Total consorcio: {fmt(expObj.total_expensa||0)}
+                  {' · '}En el certificado: <strong>{(parseFloat(pendPeriodo)||0) > 0 ? `pendientes ${fmt(parseFloat(pendPeriodo))}` : 'al día'}</strong>
+                </div>
               </div>
             )}
           </Card>
@@ -455,20 +525,20 @@ export default function CertificadoLibreDeuda() {
                       <td style={{ padding:'8px 12px', fontSize:11, color:GR, whiteSpace:'nowrap' }}>
                         {c.fecha_emision ? new Date(c.fecha_emision+'T12:00:00').toLocaleDateString('es-AR') : '—'}
                       </td>
-                      <td style={{ padding:'8px 12px', fontWeight:700 }}>UF {c.numero_uf}</td>
+                      <td style={{ padding:'8px 12px', fontWeight:700 }}>UF {c.uf_numero}</td>
                       <td style={{ padding:'8px 12px' }}>{c.solicitante}</td>
                       <td style={{ padding:'8px 12px', fontSize:11, color:GR, textTransform:'capitalize' }}>{c.tipo_solicitante}</td>
                       <td style={{ padding:'8px 12px' }}>
                         <span style={{ fontWeight:700,
-                          color: c.estado_deuda==='SI' ? RJ : VD }}>
-                          {c.estado_deuda==='SI' ? `🔴 Con deuda $${(c.monto_deuda||0).toLocaleString('es-AR')}` : '🟢 Sin deuda'}
+                          color: c.deuda_estado==='SI' ? RJ : VD }}>
+                          {c.deuda_estado==='SI' ? `🔴 Con deuda $${(Number(c.deuda_monto)||0).toLocaleString('es-AR')}` : '🟢 Sin deuda'}
                         </span>
                       </td>
                       <td style={{ padding:'8px 12px', fontSize:11, color:GR }}>
                         {periodoLabel(c.periodo_actual||'')}
                       </td>
                       <td style={{ padding:'8px 12px', fontWeight:600, color:AZ }}>
-                        {c.monto_expensa_actual ? fmt(c.monto_expensa_actual) : '—'}
+                        {c.monto_periodo_actual ? fmt(c.monto_periodo_actual) : '—'}
                       </td>
                     </tr>
                   ))}
