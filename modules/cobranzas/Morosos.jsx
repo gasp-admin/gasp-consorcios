@@ -1,11 +1,11 @@
 // modules — Morosos.jsx
-// Morosos según la CUENTA CORRIENTE (saldo deudor real). Filtros por meses de mora e importe,
+// Morosos según la CUENTA CORRIENTE (saldo deudor real; nativos vía EF get-cuenta-corriente). Filtros por meses de mora e importe,
 // selección múltiple y 3 modelos de intimación (1º informativo, 2º firme, 3º formal) a elección.
 
 import { useState, useEffect, useMemo } from 'react'
 import { useApp } from '../../context/AppContext'
 import { supabase } from '../../lib/supabase'
-import { AZ, VD, RJ, AM, GR } from '../../lib/config'
+import { AZ, VD, RJ, AM, GR, SUPA_URL } from '../../lib/config'
 import { fmt } from '../../lib/formatters'
 import { Btn, BtnSec, Card } from '../../components/ui'
 import { LOGO_ADM_B64 } from '../../lib/logo'
@@ -109,7 +109,6 @@ export default function Morosos() {
 
   async function cargar() {
     setLoading(true)
-    const corte = consorcioActivo?.fecha_corte_nativo || null
     const { data: exps } = await supabase.from('con_expensas')
       .select('id, periodo, fecha_vencimiento, fuente').eq('consorcio_id', consorcioId).eq('estado', 'cerrada')
       .order('periodo', { ascending: false }).limit(1)
@@ -123,32 +122,40 @@ export default function Morosos() {
     }
 
     const saldoUF = {}
-    if (corte) {
-      const { data: movs } = await supabase.from('con_movimientos_unidad')
-        .select('unidad_id, tipo, monto, categoria, id, fecha')
-        .eq('consorcio_id', consorcioId).eq('estado', 'vigente')
-      for (const m of (movs || [])) {
-        const esApert = String(m.id || '').startsWith('MOV-APERT-')
-        if (!esApert && String(m.fecha || '') < corte) continue
-        const val = m.tipo === 'debito' ? Number(m.monto || 0) : -Number(m.monto || 0)
-        if (!saldoUF[m.unidad_id]) saldoUF[m.unidad_id] = { deuda: 0, interes: 0 }
-        saldoUF[m.unidad_id].deuda += val
-        if (m.categoria === 'interes_mora' && m.tipo === 'debito') saldoUF[m.unidad_id].interes += Number(m.monto || 0)
+    const esNativo = consorcioActivo?.modelo_cc == null
+    if (esNativo) {
+      // (dic-2026) FUENTE ÚNICA: la deuda de cada UF nativa es el saldo de su CUENTA CORRIENTE
+      // (EF get-cuenta-corriente, la misma que usan la pantalla de cta cte, el Portal y el recibo).
+      // Antes: con corte nativo se sumaban SOLO los movimientos (apertura − pagos + recargos), sin las
+      // expensas ni los intereses liquidados después del corte → deuda subestimada y UF morosas que no
+      // aparecían (ej. Náyades); born-native tomaba el detalle cerrado sin los pagos posteriores.
+      //   deuda   = saldo total de la cta cte (incluye la expensa vigente aún no vencida) → reclamo
+      //   vencida = saldo acumulado a hoy (líneas con fecha ≤ hoy)                       → criterio de mora
+      //   interes = suma de las líneas de interés/recargo de la cta cte
+      const { data: { session: sess } } = await supabase.auth.getSession()
+      const hoy = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' })
+      const ufsCons = (unidades || []).filter(u => u.consorcio_id === consorcioId || !u.consorcio_id)
+      const cargarUF = async (u) => {
+        try {
+          const r = await fetch(`${SUPA_URL}/functions/v1/get-cuenta-corriente`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sess?.access_token}` },
+            body: JSON.stringify({ unidad_id: u.id }),
+          })
+          const d = await r.json().catch(() => ({}))
+          if (!r.ok) return
+          const lineas = d.lineas || []
+          let vencida = 0, interes = 0, ultExp = 0
+          for (const l of lineas) {
+            if (String(l.fecha || '').slice(0, 10) <= hoy) vencida = Number(l.saldo_acum || 0)
+            if (l.origen === 'mora' && l.tipo === 'debito') interes += Number(l.monto || 0)
+            if (l.origen === 'expensa') ultExp = Number(l.monto || 0)
+          }
+          saldoUF[u.id] = { deuda: Number(d.saldo_total || 0), vencida, interes }
+          if (ultExp > 0) expUF[u.id] = ultExp
+        } catch (_) { /* UF sin cta cte: no se lista */ }
       }
-    } else if (ult && ult.fuente === 'gasp') {
-      // Born-native puro (sin corte, sin con_liquidacion_uf): el saldo vive en con_expensas_detalle.
-      const { data: dets } = await supabase.from('con_expensas_detalle')
-        .select('unidad_id, saldo_anterior, monto, interes_mora, pagos_periodo').eq('expensa_id', ult.id)
-      for (const d of (dets || [])) {
-        const sa = Number(d.saldo_anterior || 0), mo = Number(d.monto || 0)
-        const im = Number(d.interes_mora || 0), pg = Number(d.pagos_periodo || 0)
-        saldoUF[d.unidad_id] = {
-          deuda: sa + mo + im - pg,   // saldo total exacto (= cta cte / PDF) -> reclamo
-          vencida: sa - pg,           // capital que arrastra de periodos previos -> criterio de mora
-          interes: im,
-        }
-        expUF[d.unidad_id] = mo       // expensa del periodo (para estimar meses de mora)
-      }
+      for (let i = 0; i < ufsCons.length; i += 6) await Promise.all(ufsCons.slice(i, i + 6).map(cargarUF))
     } else if (ult) {
       const { data: lufs } = await supabase.from('con_liquidacion_uf')
         .select('unidad_id, deuda, interes, ajustes, total_uf').eq('expensa_id', ult.id)
